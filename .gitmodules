@@ -1,0 +1,3 @@
+[submodule "MedImageInsights"]
+	path = MedImageInsights
+	url = https://huggingface.co/lion-ai/MedImageInsights
