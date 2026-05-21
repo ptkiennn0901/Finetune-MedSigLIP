@@ -1,8 +1,9 @@
 """
-MedCXRDataset - PyTorch Dataset cho 3 bộ dữ liệu CXR (Chest X-Ray):
+MedCXRDataset - PyTorch Dataset cho 4 bộ dữ liệu CXR (Chest X-Ray):
   1. Indiana (OpenIndiana)  - JSON + PNG images
   2. VNMedical_bv175        - HuggingFace Parquet (image bytes inline)
   3. MIMIC-CXR              - JSON metadata + separate image files + txt reports
+  4. Xray175 (BV175)        - JSON metadata + thư mục ảnh DICOM-exported (DX/CR/MG)
 
 Model MedSigLIP_PhoBERT dùng 2 encoder riêng:
   - Vision: google/medsiglip-448  → dùng SiglipImageProcessor
@@ -15,7 +16,7 @@ Cách dùng:
     image_processor = AutoImageProcessor.from_pretrained("google/medsiglip-448")
     text_tokenizer  = AutoTokenizer.from_pretrained("vinai/phobert-base-v2")
 
-    train_dataset, val_dataset = build_datasets(image_processor, text_tokenizer)
+    train_dataset, val_dataset, test_dataset = build_datasets(image_processor, text_tokenizer)
 """
 
 import io
@@ -65,6 +66,223 @@ def _tokenize(text_tokenizer, text: str, max_length: int = 256) -> Dict:
     )
 
 
+
+import json
+from pathlib import Path
+from typing import List, Tuple, Optional, Sequence
+
+from PIL import Image
+from torch.utils.data import Dataset
+
+
+class Xray175Dataset(Dataset):
+    """
+    Dataset từ file JSON metadata + thư mục ảnh Xray_175.
+
+    JSON là một dict lớn dạng:
+        {
+            "YeuCauChiTiet_Id | SoVaoVien": {
+                "YeuCauChiTiet_Id": int,
+                "SoVaoVien": int,
+                "TenDichVu": str,
+                "MO_TA": str | None,
+                "KET_LUAN": str | None,
+                "Modalities_DICOM": ["DX"] hoặc ["CR"],
+                "split": "train" | "val" | "test"
+            },
+            ...
+        }
+
+    Cấu trúc folder ảnh:
+        images_root/
+        ├── CR/
+        ├── DX/
+        │   ├── SoVaoVien_YeuCauChiTiet_Id/
+        │   │   ├── Series_1_No_Description/
+        │   │   │   ├── image.jpg / image.png / ...
+        ├── MG/
+
+    Ví dụ:
+        SoVaoVien = 24317559
+        YeuCauChiTiet_Id = 34284069
+        Modalities_DICOM = ["DX"]
+
+    Dataset sẽ tìm ảnh trong:
+        images_root/DX/24317559_34284069/
+
+    Mỗi ảnh tìm được sẽ được ghép với cùng caption từ JSON.
+    """
+
+    def __init__(
+        self,
+        json_path: str,
+        images_root: str,
+        image_processor,
+        text_tokenizer,
+        split: str = "train",
+        modalities: Optional[Sequence[str]] = None,
+        use_ket_luan_only: bool = False,
+        use_ten_dich_vu: bool = True,
+        max_text_length: int = 256,
+        image_exts: Sequence[str] = (".jpg", ".jpeg", ".png", ".bmp", ".webp"),
+    ):
+        super().__init__()
+
+        self.images_root = Path(images_root)
+        self.transform = build_transform(image_processor)
+        self.text_tokenizer = text_tokenizer
+        self.max_text_length = max_text_length
+        self.use_ket_luan_only = use_ket_luan_only
+        self.use_ten_dich_vu = use_ten_dich_vu
+        self.image_exts = tuple(ext.lower() for ext in image_exts)
+
+        if split not in ("train", "val", "test", "all"):
+            raise ValueError(
+                f"split phải là 'train'/'val'/'test'/'all', nhận: {split}"
+            )
+        self.split = split
+
+        self.modalities = None
+        if modalities is not None:
+            self.modalities = set(m.upper() for m in modalities)
+
+        with open(json_path, "r", encoding="utf-8") as f:
+            all_data = json.load(f)
+
+        # samples: list of (img_path, caption, patient_id, meta_key)
+        self.samples: List[Tuple[str, str, str, str]] = []
+
+        for meta_key, info in all_data.items():
+            # Lọc split
+            item_split = info.get("split")
+            if self.split != "all" and item_split != self.split:
+                continue
+
+            yeu_cau_id = info.get("YeuCauChiTiet_Id")
+            so_vao_vien = info.get("SoVaoVien")
+            modalities_dicom = info.get("Modalities_DICOM", [])
+
+            if yeu_cau_id is None or so_vao_vien is None:
+                continue
+
+            if not modalities_dicom:
+                continue
+
+            # Tên folder con theo format bạn nói:
+            # SoVaoVien_YeuCauChiTiet_Id
+            folder_name = f"{so_vao_vien}_{yeu_cau_id}"
+
+            caption = self._build_caption(info)
+            if not caption:
+                caption = "X-quang"
+
+            # Dùng SoVaoVien làm patient_id
+            # Nếu muốn mỗi request là độc lập, đổi thành:
+            # patient_id = f"xray175_{so_vao_vien}_{yeu_cau_id}"
+            patient_id = f"xray175_{so_vao_vien}"
+
+            for modality in modalities_dicom:
+                modality = str(modality).upper()
+
+                if self.modalities is not None and modality not in self.modalities:
+                    continue
+
+                study_dir = self.images_root / modality / folder_name
+
+                if not study_dir.exists():
+                    continue
+
+                image_paths = self._find_images(study_dir)
+
+                for img_path in image_paths:
+                    self.samples.append(
+                        (
+                            str(img_path),
+                            caption,
+                            patient_id,
+                            meta_key,
+                        )
+                    )
+
+        if not self.samples:
+            import warnings
+            warnings.warn(
+                f"Xray175Dataset: không tìm thấy sample nào với split='{split}'. "
+                f"Kiểm tra images_root={images_root}, json_path={json_path}, "
+                f"modalities={modalities}."
+            )
+
+    def _find_images(self, study_dir: Path) -> List[Path]:
+        """
+        Tìm tất cả ảnh bên trong folder study_dir, bao gồm cả các Series con.
+        """
+        image_paths = []
+
+        for p in study_dir.rglob("*"):
+            if p.is_file() and p.suffix.lower() in self.image_exts:
+                image_paths.append(p)
+
+        return sorted(image_paths)
+
+    def _build_caption(self, info: dict) -> str:
+        """
+        Tạo caption từ metadata.
+
+        Nếu use_ket_luan_only=True:
+            caption = KET_LUAN
+
+        Nếu use_ket_luan_only=False:
+            caption = TenDichVu + MO_TA + KET_LUAN
+            hoặc MO_TA + KET_LUAN nếu use_ten_dich_vu=False
+        """
+        ten_dich_vu = (info.get("TenDichVu") or "").strip()
+        mo_ta = (info.get("MO_TA") or "").strip()
+        ket_luan = (info.get("KET_LUAN") or "").strip()
+
+        if self.use_ket_luan_only:
+            return ket_luan
+
+        parts = []
+
+        if self.use_ten_dich_vu and ten_dich_vu:
+            parts.append(ten_dich_vu)
+
+        if mo_ta:
+            parts.append(mo_ta)
+
+        if ket_luan:
+            parts.append(ket_luan)
+
+        return " ".join(parts).strip()
+
+    @property
+    def patient_ids(self) -> List[str]:
+        """
+        Trả về patient_id tương ứng với từng sample.
+        """
+        return [s[2] for s in self.samples]
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        img_path, caption, patient_id, meta_key = self.samples[idx]
+        image = Image.open(img_path).convert("RGB")
+        pixel_values = self.transform(image)
+
+        caption = caption or "X-quang"
+        tokens = _tokenize(
+            self.text_tokenizer,
+            caption,
+            self.max_text_length,
+        )
+
+        return {
+            "pixel_values": pixel_values,
+            "input_ids": tokens["input_ids"].squeeze(0),
+            "attention_mask": tokens["attention_mask"].squeeze(0),
+            "patient_id": patient_id,
+        }
 # ---------------------------------------------------------------------------
 # 1. Indiana Dataset
 # ---------------------------------------------------------------------------
@@ -72,18 +290,22 @@ def _tokenize(text_tokenizer, text: str, max_length: int = 256) -> Dict:
 class IndianaDataset(Dataset):
     """
     Dataset từ file indiana_dataset_vietnamese.json.
-    Đã sửa: 1 report sẽ tạo ra nhiều cặp (image, caption) tương ứng với TẤT CẢ các ảnh
-    (view) của patient/study đó. Mỗi sample được gắn patient_id để UniquePatientBatchSampler
-    đảm bảo không có 2 ảnh cùng bệnh nhân trong 1 batch.
+    1 report → nhiều cặp (image, caption) tương ứng với TẤT CẢ các ảnh (view) của patient/study đó.
+
+    Split logic (giống GPT script, seed=42):
+        - Shuffle danh sách record indices với `random.Random(seed)`
+        - Chia theo tỉ lệ val_ratio / test_ratio ở CẤP ĐỘ RECORD (không phải sample)
+        → Đảm bảo cùng 1 bệnh nhân không xuất hiện ở cả train lẫn val/test.
 
     Args:
-        json_path: đường dẫn tới indiana_dataset_vietnamese.json
-        images_dir: thư mục chứa ảnh PNG
+        json_path:       đường dẫn tới indiana_dataset_vietnamese.json
+        images_dir:      thư mục chứa ảnh PNG
         image_processor: SiglipImageProcessor (từ google/medsiglip-448)
-        text_tokenizer: AutoTokenizer (từ vinai/phobert-base-v2)
-        split: "train" | "val" | "all"
-        val_ratio: tỉ lệ validation
-        seed: random seed
+        text_tokenizer:  AutoTokenizer (từ vinai/phobert-base-v2)
+        split:           "train" | "val" | "test" | "all"
+        val_ratio:       tỉ lệ validation (mặc định 10%)
+        test_ratio:      tỉ lệ test (mặc định 10%)
+        seed:            random seed (mặc định 42 – khớp với GPT script)
         max_text_length: max token length cho PhoBERT
     """
 
@@ -95,6 +317,7 @@ class IndianaDataset(Dataset):
         text_tokenizer,
         split: str = "train",
         val_ratio: float = 0.1,
+        test_ratio: float = 0.1,
         seed: int = 42,
         max_text_length: int = 256,
     ):
@@ -104,14 +327,49 @@ class IndianaDataset(Dataset):
         self.text_tokenizer  = text_tokenizer
         self.max_text_length = max_text_length
 
+        if split not in ("train", "val", "test", "all"):
+            raise ValueError(f"split phải là 'train'/'val'/'test'/'all', nhận: {split}")
+
         with open(json_path, "r", encoding="utf-8") as f:
             records = json.load(f)
 
-        # samples: list of (img_path, caption, patient_id)
+        n_total = len(records)
+
+        # --- Shuffle danh sách record indices (1-based) theo seed ---
+        # Khớp chính xác với logic trong GPT script:
+        #   my_list = list(range(1, N+1)); random.seed(42); random.shuffle(my_list)
+        rng = random.Random(seed)
+        shuffled_1based = list(range(1, n_total + 1))   # [1, 2, ..., N]
+        rng.shuffle(shuffled_1based)
+
+        # Chia theo tỉ lệ
+        n_val  = max(1, int(n_total * val_ratio))
+        n_test = max(1, int(n_total * test_ratio))
+        n_train = n_total - n_val - n_test
+
+        train_set = set(shuffled_1based[:n_train])
+        val_set   = set(shuffled_1based[n_train : n_train + n_val])
+        test_set  = set(shuffled_1based[n_train + n_val :])
+
+        if split == "train":
+            allowed = train_set
+        elif split == "val":
+            allowed = val_set
+        elif split == "test":
+            allowed = test_set
+        else:           # "all"
+            allowed = None
+
+        # --- Xây dựng danh sách sample từ các record được phép ---
         # patient_id = record uid hoặc index (mỗi record = 1 bệnh nhân)
-        samples = []
+        self.samples: List[Tuple[str, str, str]] = []
+
         for rec_idx, rec in enumerate(records):
-            # 1. Ghép nối text từ findings_vi và impression_vi
+            one_based = rec_idx + 1   # khớp với my_list trong GPT script
+            if allowed is not None and one_based not in allowed:
+                continue
+
+            # 1. Ghép caption từ findings_vi và impression_vi
             parts = []
             if rec.get("findings_vi"):
                 parts.append(rec["findings_vi"].strip())
@@ -119,33 +377,16 @@ class IndianaDataset(Dataset):
                 parts.append(rec["impression_vi"].strip())
 
             caption = " ".join(parts).strip()
-
-            # Nếu không có text thì bỏ qua study này
             if not caption:
                 continue
 
-            # Dùng uid của record (hoặc index) làm patient_id
             patient_id = f"indiana_{rec.get('uid', rec_idx)}"
 
             # 2. Lấy TẤT CẢ các ảnh (không phân biệt Frontal hay Lateral)
             for img_info in rec.get("images", []):
                 img_path = self.images_dir / img_info["filename"]
-
-                # Nếu ảnh tồn tại, thêm vào danh sách mẫu
                 if img_path.exists():
-                    samples.append((str(img_path), caption, patient_id))
-
-        # 3. Chia tập train/val
-        rng = random.Random(seed)
-        rng.shuffle(samples)
-
-        n_val = max(1, int(len(samples) * val_ratio))
-        if split == "val":
-            self.samples = samples[:n_val]
-        elif split == "train":
-            self.samples = samples[n_val:]
-        else:
-            self.samples = samples
+                    self.samples.append((str(img_path), caption, patient_id))
 
     @property
     def patient_ids(self) -> List[str]:
@@ -415,44 +656,69 @@ def build_datasets(
     image_processor,
     text_tokenizer,
     # Indiana
-    indiana_json:    str = "/home/user01/aiotlab/kienpt/chest-xrays-indiana-university/indiana_dataset_vietnamese.json",
-    indiana_img_dir: str = "/home/user01/aiotlab/kienpt/chest-xrays-indiana-university/versions/2/images/images_normalized",
+    indiana_json:      str  = "/home/user01/aiotlab/kienpt/chest-xrays-indiana-university/indiana_dataset_vietnamese.json",
+    indiana_img_dir:   str  = "/home/user01/aiotlab/kienpt/chest-xrays-indiana-university/versions/2/images/images_normalized",
     # VNMedical
-    vnmedical_dir:   str = "/home/user01/aiotlab/kienpt/VNMedical_bv175/data",
+    vnmedical_dir:     str  = "/home/user01/aiotlab/kienpt/VNMedical_bv175/data",
     # MIMIC-CXR
-    mimic_json:      str = "/home/user01/aiotlab/thaind/mimic_cxr_data.json",
-    mimic_img_root:  str = "/home/user01/aiotlab/thaind/MIMIC-CXR-JPG/mimic-cxr-jpg-2.1.0.physionet.org/files",
-    mimic_rpt_root:  str = "/home/user01/aiotlab/kienpt/vietnamese_files_gg_translate",
+    mimic_json:        str  = "/home/user01/aiotlab/thaind/mimic_cxr_data.json",
+    mimic_img_root:    str  = "/home/user01/aiotlab/thaind/MIMIC-CXR-JPG/mimic-cxr-jpg-2.1.0.physionet.org/files",
+    mimic_rpt_root:    str  = "/home/user01/aiotlab/kienpt/vietnamese_files_gg_translate",
+    # Xray175 (BV175)
+    xray175_json:      str  = "/home/user01/aiotlab/kienpt/split_data_xray_ver2.json",
+    xray175_img_root:  str  = "/home/user01/aiotlab/thaind/Data-xray-175",
     # Config
-    val_ratio:       float = 0.1,
-    seed:            int   = 42,
-    max_text_length: int   = 256,
-    use_mimic:       bool  = True,
-    use_indiana:     bool  = True,
-    use_vnmedical:   bool  = True,
-) -> Tuple[ConcatDataset, ConcatDataset]:
+    val_ratio:         float = 0.1,
+    seed:              int   = 42,
+    max_text_length:   int   = 256,
+    use_mimic:         bool  = True,
+    use_indiana:       bool  = True,
+    use_vnmedical:     bool  = True,
+    use_xray175:       bool  = True,
+    # Xray175 tuning options
+    xray175_use_ket_luan_only: bool = False,
+    xray175_use_ten_dich_vu:   bool = True,
+) -> Tuple[ConcatDataset, ConcatDataset, Optional[ConcatDataset]]:
     """
-    Tạo train_dataset và val_dataset từ 3 nguồn dữ liệu.
+    Tạo train_dataset, val_dataset, và test_dataset từ 4 nguồn dữ liệu.
 
     Args:
         image_processor: SiglipImageProcessor.from_pretrained("google/medsiglip-448")
         text_tokenizer:  AutoTokenizer.from_pretrained("vinai/phobert-base-v2")
+        use_xray175:     Bật/tắt Xray175Dataset (BV175)
+        xray175_json:    Đường dẫn tới split_data_xray_ver2.json
+        xray175_img_root: Thư mục gốc chứa ảnh DX/CR/MG (Data-xray-175)
+        xray175_use_ket_luan_only: Nếu True chỉ dùng KET_LUAN làm caption
+        xray175_use_ten_dich_vu:   Nếu True thêm TenDichVu vào đầu caption
 
     Returns:
-        (train_dataset, val_dataset)
+        (train_dataset, val_dataset, test_dataset)
+        test_dataset có thể là None nếu không có dataset nào hỗ trợ split test.
     """
-    train_parts, val_parts = [], []
+    train_parts, val_parts, test_parts = [], [], []
 
     # --- Indiana ---
     if use_indiana and os.path.exists(indiana_json):
         print("[build_datasets] Loading Indiana dataset...")
-        kw = dict(image_processor=image_processor, text_tokenizer=text_tokenizer, val_ratio=val_ratio, seed=seed,
-                  max_text_length=max_text_length)
+        kw = dict(
+            image_processor=image_processor,
+            text_tokenizer=text_tokenizer,
+            val_ratio=val_ratio,
+            test_ratio=val_ratio,   # dùng cùng tỉ lệ test = val_ratio (mặc định 10%)
+            seed=seed,
+            max_text_length=max_text_length,
+        )
         indiana_train = IndianaDataset(indiana_json, indiana_img_dir, split="train", **kw)
         indiana_val   = IndianaDataset(indiana_json, indiana_img_dir, split="val",   **kw)
-        print(f"  Indiana: {len(indiana_train)} train, {len(indiana_val)} val")
+        indiana_test  = IndianaDataset(indiana_json, indiana_img_dir, split="test",  **kw)
+        print(
+            f"  Indiana: {len(indiana_train)} train, "
+            f"{len(indiana_val)} val, {len(indiana_test)} test"
+        )
         train_parts.append(indiana_train)
         val_parts.append(indiana_val)
+        if len(indiana_test) > 0:
+            test_parts.append(indiana_test)
     elif use_indiana:
         print(f"[build_datasets] Cảnh báo: không tìm thấy {indiana_json}, bỏ qua Indiana.")
 
@@ -484,14 +750,46 @@ def build_datasets(
     elif use_mimic:
         print(f"[build_datasets] Cảnh báo: không tìm thấy {mimic_json}, bỏ qua MIMIC-CXR.")
 
+    # --- Xray175 (BV175) ---
+    if use_xray175 and os.path.exists(xray175_json) and os.path.exists(xray175_img_root):
+        print("[build_datasets] Loading Xray175 dataset...")
+        kw175 = dict(
+            image_processor=image_processor,
+            text_tokenizer=text_tokenizer,
+            max_text_length=max_text_length,
+            use_ket_luan_only=xray175_use_ket_luan_only,
+            use_ten_dich_vu=xray175_use_ten_dich_vu,
+        )
+        xray175_train = Xray175Dataset(xray175_json, xray175_img_root, split="train", **kw175)
+        xray175_val   = Xray175Dataset(xray175_json, xray175_img_root, split="val",   **kw175)
+        xray175_test  = Xray175Dataset(xray175_json, xray175_img_root, split="test",  **kw175)
+        print(
+            f"  Xray175: {len(xray175_train)} train, "
+            f"{len(xray175_val)} val, {len(xray175_test)} test"
+        )
+        if len(xray175_train) > 0:
+            train_parts.append(xray175_train)
+        if len(xray175_val) > 0:
+            val_parts.append(xray175_val)
+        if len(xray175_test) > 0:
+            test_parts.append(xray175_test)
+    elif use_xray175:
+        missing = [p for p in [xray175_json, xray175_img_root] if not os.path.exists(p)]
+        print(f"[build_datasets] Cảnh báo: không tìm thấy {missing}, bỏ qua Xray175.")
+
     if not train_parts:
         raise RuntimeError("Không có dataset nào được load thành công!")
 
     train_dataset = ConcatDataset(train_parts)
     val_dataset   = ConcatDataset(val_parts) if val_parts else train_parts[0]
+    test_dataset  = ConcatDataset(test_parts) if test_parts else None
 
-    print(f"[build_datasets] Tổng: {len(train_dataset)} train, {len(val_dataset)} val")
-    return train_dataset, val_dataset
+    print(
+        f"[build_datasets] Tổng: {len(train_dataset)} train, "
+        f"{len(val_dataset)} val"
+        + (f", {len(test_dataset)} test" if test_dataset else ", 0 test")
+    )
+    return train_dataset, val_dataset, test_dataset
 
 
 def get_patient_ids(dataset) -> List[str]:

@@ -28,6 +28,7 @@ class _FakeImageProcessor:
     image_std  = [0.5, 0.5, 0.5]
 
 class _FakeTokenizer:
+    """Mock tokenizer tương thích với _tokenize() trong med_cxr_dataset (return_tensors='pt')."""
     def __call__(self, text, max_length=64, padding="max_length",
                  truncation=True, return_attention_mask=True):
         ids  = list(range(1, max_length + 1))          # dummy token ids
@@ -50,6 +51,9 @@ VNMEDICAL_DIR   = "/home/user01/aiotlab/kienpt/VNMedical_bv175/data"
 
 MIMIC_JSON      = "/home/user01/aiotlab/thaind/mimic_cxr_data.json"
 MIMIC_IMG_ROOT  = "/home/user01/aiotlab/thaind/MIMIC-CXR-JPG/mimic-cxr-jpg-2.1.0.physionet.org/files"
+
+XRAY175_JSON     = "/home/user01/aiotlab/kienpt/split_data_xray_ver2.json"
+XRAY175_IMG_ROOT = "/home/user01/aiotlab/thaind/Data-xray-175"
 
 
 # ---------------------------------------------------------------------------
@@ -88,8 +92,6 @@ def test_collate(samples):
     assert "pixel_values"   in batch
     assert "input_ids"      in batch
     assert "attention_mask" in batch
-    assert "return_loss"    in batch
-    assert batch["return_loss"] is True
     B = len(samples)
     assert batch["pixel_values"].shape[0]   == B
     assert batch["input_ids"].shape[0]      == B
@@ -107,7 +109,7 @@ def section(title):
 # Test Indiana
 # ---------------------------------------------------------------------------
 
-def test_indiana(processor, skip=False):
+def test_indiana(image_processor, text_tokenizer, skip=False):
     section("1. IndianaDataset")
     if skip:
         print(f"{SKIP} Bỏ qua theo --skip-indiana")
@@ -123,12 +125,16 @@ def test_indiana(processor, skip=False):
     ok = True
     try:
         ds_train = IndianaDataset(
-            INDIANA_JSON, INDIANA_IMG_DIR, processor,
-            use_frontal_only=True, split="train", val_ratio=0.1, seed=42,
+            INDIANA_JSON, INDIANA_IMG_DIR,
+            image_processor=image_processor,
+            text_tokenizer=text_tokenizer,
+            split="train", val_ratio=0.1, seed=42, max_text_length=64,
         )
         ds_val = IndianaDataset(
-            INDIANA_JSON, INDIANA_IMG_DIR, processor,
-            use_frontal_only=True, split="val", val_ratio=0.1, seed=42,
+            INDIANA_JSON, INDIANA_IMG_DIR,
+            image_processor=image_processor,
+            text_tokenizer=text_tokenizer,
+            split="val", val_ratio=0.1, seed=42, max_text_length=64,
         )
         print(f"{INFO} Train: {len(ds_train)} samples | Val: {len(ds_val)} samples")
         assert len(ds_train) > 0, "Train dataset rỗng!"
@@ -137,12 +143,12 @@ def test_indiana(processor, skip=False):
 
         # Test __getitem__
         sample = ds_train[0]
-        check_sample(sample)
+        check_sample(sample, max_len=64)
         print(f"{PASS} __getitem__[0] OK  | pixel_values: {sample['pixel_values'].shape}")
 
         # Test cuối list
         sample_last = ds_train[len(ds_train) - 1]
-        check_sample(sample_last)
+        check_sample(sample_last, max_len=64)
         print(f"{PASS} __getitem__[last] OK")
 
         # Test collate
@@ -161,7 +167,7 @@ def test_indiana(processor, skip=False):
 # Test VNMedical
 # ---------------------------------------------------------------------------
 
-def test_vnmedical(processor, skip=False):
+def test_vnmedical(image_processor, text_tokenizer, skip=False):
     section("2. VNMedicalDataset")
     if skip:
         print(f"{SKIP} Bỏ qua theo --skip-vnmedical")
@@ -182,18 +188,28 @@ def test_vnmedical(processor, skip=False):
 
     ok = True
     try:
-        ds_train = VNMedicalDataset(VNMEDICAL_DIR, processor, split="train")
-        ds_val   = VNMedicalDataset(VNMEDICAL_DIR, processor, split="val")
+        ds_train = VNMedicalDataset(
+            VNMEDICAL_DIR,
+            image_processor=image_processor,
+            text_tokenizer=text_tokenizer,
+            split="train", max_text_length=64,
+        )
+        ds_val = VNMedicalDataset(
+            VNMEDICAL_DIR,
+            image_processor=image_processor,
+            text_tokenizer=text_tokenizer,
+            split="val", max_text_length=64,
+        )
         print(f"{INFO} Train: {len(ds_train)} samples | Val: {len(ds_val)} samples")
         assert len(ds_train) > 0, "Train dataset rỗng!"
         print(f"{PASS} Khởi tạo OK")
 
         sample = ds_train[0]
-        check_sample(sample)
+        check_sample(sample, max_len=64)
         print(f"{PASS} __getitem__[0] OK  | pixel_values: {sample['pixel_values'].shape}")
 
         sample_last = ds_train[len(ds_train) - 1]
-        check_sample(sample_last)
+        check_sample(sample_last, max_len=64)
         print(f"{PASS} __getitem__[last] OK")
 
         batch = test_collate([ds_train[i] for i in range(min(4, len(ds_train)))])
@@ -211,7 +227,7 @@ def test_vnmedical(processor, skip=False):
 # Test MIMIC-CXR
 # ---------------------------------------------------------------------------
 
-def test_mimic(processor, skip=False):
+def test_mimic(image_processor, text_tokenizer, skip=False):
     section("3. MIMICCXRDataset")
     if skip:
         print(f"{SKIP} Bỏ qua theo --skip-mimic")
@@ -227,12 +243,16 @@ def test_mimic(processor, skip=False):
     ok = True
     try:
         ds_train = MIMICCXRDataset(
-            MIMIC_JSON, MIMIC_IMG_ROOT, processor,
-            reports_root=None, split="train",
+            MIMIC_JSON, MIMIC_IMG_ROOT,
+            image_processor=image_processor,
+            text_tokenizer=text_tokenizer,
+            reports_root=None, split="train", max_text_length=64,
         )
         ds_val = MIMICCXRDataset(
-            MIMIC_JSON, MIMIC_IMG_ROOT, processor,
-            reports_root=None, split="validate",
+            MIMIC_JSON, MIMIC_IMG_ROOT,
+            image_processor=image_processor,
+            text_tokenizer=text_tokenizer,
+            reports_root=None, split="validate", max_text_length=64,
         )
         print(f"{INFO} Train: {len(ds_train)} samples | Val: {len(ds_val)} samples")
         print(f"{PASS} Khởi tạo OK")
@@ -241,11 +261,11 @@ def test_mimic(processor, skip=False):
             print(f"{SKIP} Train dataset rỗng – kiểm tra lại images_root và cấu trúc thư mục")
         else:
             sample = ds_train[0]
-            check_sample(sample)
+            check_sample(sample, max_len=64)
             print(f"{PASS} __getitem__[0] OK  | pixel_values: {sample['pixel_values'].shape}")
 
             sample_last = ds_train[len(ds_train) - 1]
-            check_sample(sample_last)
+            check_sample(sample_last, max_len=64)
             print(f"{PASS} __getitem__[last] OK")
 
             batch = test_collate([ds_train[i] for i in range(min(4, len(ds_train)))])
@@ -260,29 +280,123 @@ def test_mimic(processor, skip=False):
 
 
 # ---------------------------------------------------------------------------
+# Test Xray175Dataset
+# ---------------------------------------------------------------------------
+
+def test_xray175(image_processor, text_tokenizer, skip=False):
+    section("4. Xray175Dataset (BV175)")
+    if skip:
+        print(f"{SKIP} Bỏ qua theo --skip-xray175")
+        return True
+
+    import os
+    if not os.path.exists(XRAY175_JSON):
+        print(f"{SKIP} File JSON không tồn tại: {XRAY175_JSON}")
+        return True
+    if not os.path.exists(XRAY175_IMG_ROOT):
+        print(f"{SKIP} Thư mục ảnh không tồn tại: {XRAY175_IMG_ROOT}")
+        return True
+
+    from med_cxr_dataset import Xray175Dataset
+
+    ok = True
+    try:
+        kw = dict(
+            json_path=XRAY175_JSON,
+            images_root=XRAY175_IMG_ROOT,
+            image_processor=image_processor,
+            text_tokenizer=text_tokenizer,
+            max_text_length=64,
+        )
+
+        ds_train = Xray175Dataset(**kw, split="train")
+        ds_val   = Xray175Dataset(**kw, split="val")
+        ds_test  = Xray175Dataset(**kw, split="test")
+        print(
+            f"{INFO} Train: {len(ds_train)} | Val: {len(ds_val)} | Test: {len(ds_test)} samples"
+        )
+        assert len(ds_train) > 0, "Train dataset rỗng!"
+        assert len(ds_val) > 0, "Val dataset rỗng!"
+        assert len(ds_test) > 0, "Test dataset rỗng!"
+        print(f"{PASS} Khởi tạo & 3-split OK")
+
+        # Kiểm tra __getitem__
+        sample = ds_train[0]
+        check_sample(sample, max_len=64)
+        print(
+            f"{PASS} __getitem__[0] train OK  | "
+            f"pixel_values: {sample['pixel_values'].shape}"
+        )
+        print(f"{INFO} patient_id: {sample['patient_id']!r}")
+
+        sample_last = ds_train[len(ds_train) - 1]
+        check_sample(sample_last, max_len=64)
+        print(f"{PASS} __getitem__[last] train OK")
+
+        # Kiểm tra val sample
+        val_sample = ds_val[0]
+        check_sample(val_sample, max_len=64)
+        print(f"{PASS} __getitem__[0] val OK")
+
+        # Kiểm tra test sample
+        test_sample = ds_test[0]
+        check_sample(test_sample, max_len=64)
+        print(f"{PASS} __getitem__[0] test OK")
+
+        # collate
+        batch = test_collate([ds_train[i] for i in range(min(4, len(ds_train)))])
+        print(f"{PASS} collate_fn OK  | batch pixel_values: {batch['pixel_values'].shape}")
+
+        # Kiểm tra patient_ids property
+        pids = ds_train.patient_ids
+        assert len(pids) == len(ds_train), "patient_ids length sai"
+        assert all(pid.startswith("xray175_") for pid in pids[:5]), \
+            f"patient_id format sai: {pids[:3]}"
+        print(f"{PASS} patient_ids OK  | ví dụ: {pids[:2]}")
+
+    except Exception as e:
+        print(f"{FAIL} Xray175Dataset: {e}")
+        traceback.print_exc()
+        ok = False
+
+    return ok
+
+
+# ---------------------------------------------------------------------------
 # Test build_datasets()
 # ---------------------------------------------------------------------------
 
-def test_build_datasets(processor, skip_indiana, skip_vnmedical, skip_mimic):
-    section("4. build_datasets() tổng hợp")
+def test_build_datasets(image_processor, text_tokenizer, skip_indiana, skip_vnmedical, skip_mimic, skip_xray175):
+    section("5. build_datasets() tổng hợp")
     from med_cxr_dataset import build_datasets
 
     ok = True
     try:
-        train_ds, val_ds = build_datasets(
-            processor,
+        train_ds, val_ds, test_ds = build_datasets(
+            image_processor,
+            text_tokenizer,
             use_indiana=not skip_indiana,
             use_vnmedical=not skip_vnmedical,
             use_mimic=not skip_mimic,
+            use_xray175=not skip_xray175,
         )
-        print(f"{INFO} Total train: {len(train_ds)} | Total val: {len(val_ds)}")
+        print(
+            f"{INFO} Total train: {len(train_ds)} | Total val: {len(val_ds)}"
+            + (f" | Total test: {len(test_ds)}" if test_ds else " | test: None")
+        )
         assert len(train_ds) > 0
         print(f"{PASS} build_datasets() OK")
 
         # Lấy 1 sample từ train và val để đảm bảo không lỗi
-        check_sample(train_ds[0])
-        check_sample(val_ds[0])
-        print(f"{PASS} Sample từ ConcatDataset OK")
+        check_sample(train_ds[0], max_len=64)
+        check_sample(val_ds[0], max_len=64)
+        print(f"{PASS} Sample từ ConcatDataset (train, val) OK")
+
+        if test_ds is not None and len(test_ds) > 0:
+            check_sample(test_ds[0], max_len=64)
+            print(f"{PASS} Sample từ ConcatDataset (test) OK")
+        else:
+            print(f"{INFO} test_ds = None hoặc rỗng (chỉ Xray175 có test split).")
 
     except RuntimeError as e:
         # RuntimeError "Không có dataset nào" → chấp nhận nếu tất cả bị skip
@@ -304,6 +418,7 @@ def main():
     parser.add_argument("--skip-indiana",   action="store_true", help="Bỏ qua test Indiana")
     parser.add_argument("--skip-vnmedical", action="store_true", help="Bỏ qua test VNMedical")
     parser.add_argument("--skip-mimic",     action="store_true", help="Bỏ qua test MIMIC-CXR")
+    parser.add_argument("--skip-xray175",   action="store_true", help="Bỏ qua test Xray175")
     args = parser.parse_args()
 
     print("\n" + "="*60)
@@ -313,17 +428,21 @@ def main():
     print(f"  Python   : {sys.version.split()[0]}")
     print(f"  Processor: FakeProcessor (mock, không load model thật)")
 
-    processor = FakeProcessor()
+    image_processor = _FakeImageProcessor()
+    text_tokenizer  = _FakeTokenizer()
 
     results = {
-        "Indiana"       : test_indiana(processor,   skip=args.skip_indiana),
-        "VNMedical"     : test_vnmedical(processor, skip=args.skip_vnmedical),
-        "MIMIC-CXR"     : test_mimic(processor,     skip=args.skip_mimic),
+        "Indiana"       : test_indiana(image_processor, text_tokenizer,  skip=args.skip_indiana),
+        "VNMedical"     : test_vnmedical(image_processor, text_tokenizer, skip=args.skip_vnmedical),
+        "MIMIC-CXR"     : test_mimic(image_processor, text_tokenizer,     skip=args.skip_mimic),
+        "Xray175"       : test_xray175(image_processor, text_tokenizer,   skip=args.skip_xray175),
         "build_datasets": test_build_datasets(
-            processor,
+            image_processor,
+            text_tokenizer,
             skip_indiana=args.skip_indiana,
             skip_vnmedical=args.skip_vnmedical,
             skip_mimic=args.skip_mimic,
+            skip_xray175=args.skip_xray175,
         ),
     }
 

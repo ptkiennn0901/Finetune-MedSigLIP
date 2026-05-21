@@ -1,0 +1,10 @@
+# Ignore checkpoints
+checkpoints_job/
+checkpoints_medimageinsights_ver1/
+checkpoints_medimageinsights_ver2/
+checkpoints_medimageinsights_ver_fixed/
+Trust_ckpt/
+wandb/
+checkpoints_unfreeze_3_inhouse/
+checkpoints_unfreeze_2/
+__pycache__/
