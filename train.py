@@ -82,9 +82,18 @@ def parse_args():
     parser.add_argument("--use_indiana",   action="store_true", default=True)
     parser.add_argument("--use_vnmedical", action="store_true", default=True)
     parser.add_argument("--use_mimic",     action="store_true", default=True)
+    parser.add_argument("--use_xray175",   action="store_true", default=True,
+                        help="Bật Xray175Dataset (BV175) vào quá trình train/val/test")
     parser.add_argument("--no_indiana",    dest="use_indiana",   action="store_false")
     parser.add_argument("--no_vnmedical",  dest="use_vnmedical", action="store_false")
     parser.add_argument("--no_mimic",      dest="use_mimic",     action="store_false")
+    parser.add_argument("--no_xray175",    dest="use_xray175",   action="store_false",
+                        help="Tắt Xray175Dataset")
+    parser.add_argument("--xray175_ket_luan_only", action="store_true", default=False,
+                        help="Chỉ dùng KET_LUAN làm caption cho Xray175 (bỏ qua MO_TA)")
+    parser.add_argument("--xray175_no_ten_dich_vu", dest="xray175_use_ten_dich_vu",
+                        action="store_false", default=True,
+                        help="Bỏ TenDichVu khỏi caption Xray175")
 
     # Training
     parser.add_argument("--epochs",       type=int,   default=5)
@@ -296,7 +305,7 @@ def main():
 
     # ---- Datasets ----
     logger.info("Building datasets...")
-    train_ds, val_ds = build_datasets(
+    train_ds, val_ds, test_ds = build_datasets(
         image_processor=image_processor,
         text_tokenizer=text_tokenizer,
         val_ratio=args.val_ratio,
@@ -305,6 +314,9 @@ def main():
         use_indiana=args.use_indiana,
         use_vnmedical=args.use_vnmedical,
         use_mimic=args.use_mimic,
+        use_xray175=args.use_xray175,
+        xray175_use_ket_luan_only=args.xray175_ket_luan_only,
+        xray175_use_ten_dich_vu=args.xray175_use_ten_dich_vu,
     )
 
     # ---- UniquePatientBatchSampler ----
@@ -348,6 +360,31 @@ def main():
         collate_fn=collate_fn,
         pin_memory=True,
     )
+
+    # Test DataLoader (chỉ có khi test_ds không None)
+    test_loader = None
+    if test_ds is not None and len(test_ds) > 0:
+        test_patient_ids = get_patient_ids(test_ds)
+        test_sampler = UniquePatientBatchSampler(
+            patient_ids=test_patient_ids,
+            batch_size=args.batch_size,
+            drop_last=False,
+            seed=args.seed,
+        )
+        test_loader = DataLoader(
+            test_ds,
+            batch_sampler=test_sampler,
+            num_workers=args.num_workers,
+            collate_fn=collate_fn,
+            pin_memory=True,
+        )
+        logger.info(
+            f"  Unique patients (test): {len(set(test_patient_ids)):,} | "
+            f"Est. batches: {len(test_sampler)}"
+        )
+    else:
+        logger.info("  Không có test set (test_loader = None).")
+
     logger.info(f"Train batches: {len(train_loader)}, Val batches: {len(val_loader)}")
 
     # ---- Model ----
@@ -443,20 +480,31 @@ def main():
 
         val_loss = eval_one_epoch(model, val_loader, device, args)
 
+        # --- Eval trên test set (nếu có) ---
+        test_loss = None
+        if test_loader is not None:
+            test_loss = eval_one_epoch(model, test_loader, device, args)
+
         current_lr = scheduler.get_last_lr()[0]
-        logger.info(
-            f"Epoch {epoch} | train_loss={train_loss:.4f} | val_loss={val_loss:.4f} "
-            f"| lr={current_lr:.2e}"
+        log_msg = (
+            f"Epoch {epoch} | train_loss={train_loss:.4f} | val_loss={val_loss:.4f}"
         )
+        if test_loss is not None:
+            log_msg += f" | test_loss={test_loss:.4f}"
+        log_msg += f" | lr={current_lr:.2e}"
+        logger.info(log_msg)
 
         # --- W&B epoch log ---
         if use_wandb:
-            wandb.log({
+            log_dict = {
                 "train/epoch_loss": train_loss,
                 "val/epoch_loss":   val_loss,
                 "train/lr":         current_lr,
                 "epoch":            epoch,
-            })
+            }
+            if test_loss is not None:
+                log_dict["test/epoch_loss"] = test_loss
+            wandb.log(log_dict)
 
         # Save checkpoint
         is_best = val_loss < best_val_loss
@@ -464,6 +512,9 @@ def main():
             best_val_loss = val_loss
 
         if epoch % args.save_every == 0 or is_best:
+
+
+
             ckpt = {
                 "epoch":          epoch,
                 "model":          model.state_dict(),
