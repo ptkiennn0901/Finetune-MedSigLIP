@@ -242,8 +242,7 @@ class Xray175Dataset(Dataset):
         if self.use_ket_luan_only:
             return ket_luan
 
-        parts = []
-
+        parts = ["Đây là một ảnh chụp X-quang.",]
         if self.use_ten_dich_vu and ten_dich_vu:
             parts.append(ten_dich_vu)
 
